@@ -2,11 +2,13 @@
 Scorers: Classes for assigning scores to dataset examples.
 """
 
-from .supervised import CrossEntropyScorer, EL2NScorer, ForgettingScorer, DataMapsScorer
+from .supervised import CrossEntropyScorer, EL2NScorer, ForgettingScorer, DataMapsScorer, AUMScorer, add_aum_threshold_samples
 from .instruction import IFDScorer
 from .unsupervised import KMeansCentroidDistanceScorer, PerplexityScorer, SemDeDupScorer, DSIRScorer
 
 __all__ = [
+    "AUMScorer",
+    "add_aum_threshold_samples",
     "CrossEntropyScorer",
     "DataMapsScorer",
     "DSIRScorer",

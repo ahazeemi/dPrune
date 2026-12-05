@@ -4,10 +4,10 @@ from datasets import Dataset
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 from transformers import PreTrainedModel, PreTrainedTokenizer
-from typing import Sequence, Union
+from typing import Optional, Sequence, Union
 
 from ..base import Scorer
-from ..callbacks import ForgettingCallback, DataMapsCallback
+from ..callbacks import ForgettingCallback, DataMapsCallback, AUMCallback
 
 
 class CrossEntropyScorer(Scorer):
@@ -206,3 +206,133 @@ class DataMapsScorer(Scorer):
         for name in self.METRICS:
             dataset = dataset.add_column(name, stats[name])
         return dataset.add_column("score", stats[self.metric])
+
+
+class AUMScorer(Scorer):
+    """
+    Area Under the Margin (AUM) from Pleiss et al., NeurIPS 2020, "Identifying
+    Mislabeled Data using the Area Under the Margin Ranking"
+    (https://arxiv.org/abs/2001.10528).
+
+    Works with an `AUMCallback` used during training. An example's margin is the
+    logit of its assigned label minus the largest other logit; AUM is that margin
+    averaged over training. Correctly labeled examples are pushed towards their
+    label by their own gradient *and* by similar examples, so their AUM grows.
+    Mislabeled examples are pulled the other way by similar examples, so their
+    AUM stays low or negative. The score is the AUM: **low = likely mislabeled**.
+
+    Remove suspected label noise with `ThresholdPruner(threshold, keep="above")`
+    or drop the lowest fraction with `TopKPruner`.
+
+    Picking the threshold: the paper adds *threshold samples*, a random
+    `N / (c + 1)` subset whose labels are moved to a fake extra class `c`, so
+    they are mislabeled by construction. Use `add_aum_threshold_samples` to build
+    them (the model then needs `c + 1` output labels), train with an
+    `AUMCallback`, and pass `threshold_column="is_threshold_sample"` here.
+    The scorer sets `self.threshold_` to the `percentile`-th percentile of the
+    threshold samples' AUM (99 in the paper), adds a boolean
+    `is_mislabeled` column (`score <= threshold_`, always False for the threshold
+    samples themselves) and `prune_mislabeled` drops threshold samples and
+    flagged examples in one step. The paper repeats this with a second disjoint
+    set of threshold samples so every example gets scored without a fake label.
+    """
+
+    def __init__(
+        self,
+        aum_callback: AUMCallback,
+        threshold_column: Optional[str] = None,
+        percentile: float = 99.0,
+    ):
+        if not 0.0 <= percentile <= 100.0:
+            raise ValueError("percentile must be in [0, 100].")
+        self.callback = aum_callback
+        self.threshold_column = threshold_column
+        self.percentile = percentile
+        self.threshold_: Optional[float] = None
+
+    def score(self, dataset: Dataset, **kwargs) -> Dataset:
+        scores = self.callback.calculate_aum()
+        if len(scores) != len(dataset):
+            raise ValueError(
+                f"The number of examples recorded by the callback ({len(scores)}) does not "
+                f"match the dataset size ({len(dataset)}). Ensure the same dataset was used "
+                "for training and scoring."
+            )
+        dataset = dataset.add_column("score", scores)
+
+        if self.threshold_column is not None:
+            if self.threshold_column not in dataset.column_names:
+                raise ValueError(f"Column {self.threshold_column!r} not found in the dataset.")
+            is_thr = np.asarray(dataset[self.threshold_column], dtype=bool)
+            if not is_thr.any():
+                raise ValueError("No threshold samples found; cannot compute the AUM threshold.")
+            arr = np.asarray(scores, dtype=np.float64)
+            self.threshold_ = float(np.percentile(arr[is_thr], self.percentile))
+            flagged = (arr <= self.threshold_) & ~is_thr
+            dataset = dataset.add_column("is_mislabeled", flagged.tolist())
+        return dataset
+
+    def prune_mislabeled(self, scored_dataset: Dataset) -> Dataset:
+        """
+        Drops the threshold samples and every example flagged `is_mislabeled`.
+        Requires `score` to have been called with a `threshold_column`.
+        """
+        if self.threshold_ is None or "is_mislabeled" not in scored_dataset.column_names:
+            raise ValueError("Call score() with a threshold_column before prune_mislabeled().")
+        is_thr = scored_dataset[self.threshold_column]
+        flagged = scored_dataset["is_mislabeled"]
+        keep = [i for i, (t, f) in enumerate(zip(is_thr, flagged)) if not t and not f]
+        return scored_dataset.select(keep)
+
+
+def add_aum_threshold_samples(
+    dataset: Dataset,
+    num_classes: int,
+    label_column: str = "label",
+    fraction: Optional[float] = None,
+    seed: int = 0,
+    exclude_indices: Optional[Sequence[int]] = None,
+) -> Dataset:
+    """
+    Builds AUM *threshold samples* (Pleiss et al., 2020): reassigns a random
+    subset of examples to a fake extra class with index `num_classes`, so the
+    model must be trained with `num_classes + 1` labels.
+
+    Args:
+        dataset: Dataset with integer labels in `[0, num_classes)`.
+        num_classes: Number of real classes `c`.
+        label_column: Column holding the labels.
+        fraction: Fraction of examples to turn into threshold samples. Defaults
+            to `1 / (c + 1)`, as in the paper.
+        seed: Random seed.
+        exclude_indices: Indices that must not become threshold samples, e.g. the
+            ones used in a first pass, to build the paper's second disjoint set.
+
+    Returns:
+        The dataset with the modified `label_column`, the original labels in
+        `original_label`, and a boolean `is_threshold_sample` column.
+    """
+    if num_classes < 1:
+        raise ValueError("num_classes must be >= 1.")
+    if fraction is None:
+        fraction = 1.0 / (num_classes + 1)
+    if not 0.0 < fraction < 1.0:
+        raise ValueError("fraction must be in (0, 1).")
+
+    n = len(dataset)
+    excluded = set(int(i) for i in exclude_indices) if exclude_indices is not None else set()
+    candidates = np.array([i for i in range(n) if i not in excluded], dtype=int)
+    num_thr = min(int(round(fraction * n)), len(candidates))
+    if num_thr < 1:
+        raise ValueError("Not enough examples to create threshold samples.")
+    rng = np.random.default_rng(seed)
+    chosen = rng.choice(candidates, size=num_thr, replace=False)
+    is_thr = np.zeros(n, dtype=bool)
+    is_thr[chosen] = True
+
+    original = list(dataset[label_column])
+    new_labels = [num_classes if t else int(l) for l, t in zip(original, is_thr)]
+    dataset = dataset.add_column("original_label", original)
+    dataset = dataset.add_column("is_threshold_sample", is_thr.tolist())
+    dataset = dataset.remove_columns(label_column).add_column(label_column, new_labels)
+    return dataset
