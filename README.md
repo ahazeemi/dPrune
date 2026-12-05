@@ -17,6 +17,7 @@ Data pruning is the process of selecting a smaller, more informative, and a high
 * 🧠 **Supervised & Unsupervised Scoring Methods**: Includes a variety of common pruning techniques.
 * 🎯 **Supervised**: Score data based on model outputs (e.g., cross-entropy loss, forgetting scores).
 * 🔍 **Unsupervised**: Score data based on intrinsic properties (e.g., clustering embeddings, perplexity scores).
+* 🏷️ **Label-Noise Detection**: Find and remove mislabeled examples with Area Under the Margin (AUM).
 * ✂️ **Multiple Pruning Strategies**: Supports top/bottom-k, threshold, stratified, coverage-centric, importance-resampling, graph-based (D2) and random pruning.
 
 ## 📦 Installation
@@ -99,6 +100,7 @@ The `PruningPipeline` is a convenience wrapper that chains a `Scorer` and a `Pru
 - **`EL2NScorer`**: (Supervised) [EL2N](https://arxiv.org/abs/2107.07075) (Paul et al., 2021): L2 norm of the error between predicted probabilities and the one-hot label; keep the highest scores with `TopKPruner`.
 - **`ForgettingScorer`**: (Supervised) Works with a `ForgettingCallback` to score examples based on how many times they are "forgotten" during training.
 - **`DataMapsScorer`**: (Supervised) [Dataset Cartography / Data Maps](https://arxiv.org/abs/2009.10795) (Swayamdipta et al., 2020): scores examples by training-dynamics statistics (`variability`, `confidence`, `correctness`) recorded by a `DataMapsCallback`. Keep high-variability (ambiguous) examples with `TopKPruner`.
+- **`AUMScorer`**: (Supervised, label noise) [Area Under the Margin](https://arxiv.org/abs/2001.10528) (Pleiss et al., NeurIPS 2020): the assigned-label logit minus the largest other logit, averaged over training and recorded by an `AUMCallback`. Low or negative AUM = likely mislabeled. Use `add_aum_threshold_samples` to move a random `N/(c+1)` subset to a fake extra class, then `AUMScorer(cb, threshold_column="is_threshold_sample")` picks the cut-off (99th percentile of the fake-class AUMs, as in the paper) and `scorer.prune_mislabeled(scored)` removes the flagged examples. Without threshold samples, use `ThresholdPruner(threshold, keep="above")` or `TopKPruner`.
 - ...many more coming soon!
 
 
@@ -117,6 +119,33 @@ The `PruningPipeline` is a convenience wrapper that chains a `Scorer` and a `Pru
 
 - **`ForgettingCallback`**: A `TrainerCallback` that records learning events during training to be used with the `ForgettingScorer`.
 - **`DataMapsCallback`**: A `TrainerCallback` that records per-epoch gold-label probabilities, to be used with the `DataMapsScorer`.
+- **`AUMCallback`**: A `TrainerCallback` that records per-epoch margins (assigned-label logit minus the largest other logit), to be used with the `AUMScorer`.
+
+## 🏷️ Removing Mislabeled Examples with AUM
+
+```python
+from transformers import AutoModelForSequenceClassification, Trainer
+from dprune import AUMCallback, AUMScorer, add_aum_threshold_samples
+
+num_classes = 2
+# Move a random N/(c+1) subset to a fake class `num_classes`: mislabeled by construction.
+train_ds = add_aum_threshold_samples(tokenized_train, num_classes=num_classes, seed=0)
+model = AutoModelForSequenceClassification.from_pretrained(
+    "distilbert-base-uncased", num_labels=num_classes + 1
+)
+
+callback = AUMCallback()
+trainer = Trainer(model=model, args=training_args, train_dataset=train_ds, callbacks=[callback])
+callback.trainer = trainer
+trainer.train()
+
+scorer = AUMScorer(callback, threshold_column="is_threshold_sample", percentile=99)
+scored = scorer.score(train_ds)
+print(f"AUM threshold: {scorer.threshold_:.3f}, flagged: {sum(scored['is_mislabeled'])}")
+clean_ds = scorer.prune_mislabeled(scored)  # drops threshold samples and flagged examples
+```
+
+The paper runs this twice with disjoint threshold sets (`exclude_indices=...`) so every example is scored with its real label at least once.
 
 ## 🎨 Extending dPrune
 

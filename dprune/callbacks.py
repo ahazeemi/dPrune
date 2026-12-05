@@ -120,3 +120,61 @@ class DataMapsCallback(TrainerCallback):
             var[i] = float(arr.std())
             corr[i] = float((arr > 0.5).mean())
         return {"confidence": conf, "variability": var, "correctness": corr}
+
+
+class AUMCallback(TrainerCallback):
+    """
+    A TrainerCallback that records, at the end of every epoch, the *margin* of
+    each training example: the logit of its assigned label minus the largest
+    other logit. Used with `AUMScorer` (Pleiss et al., NeurIPS 2020,
+    "Identifying Mislabeled Data using the Area Under the Margin Ranking",
+    https://arxiv.org/abs/2001.10528).
+
+    The paper averages margins over every training step. This callback samples
+    one margin per epoch by running `trainer.predict` on the training set, the
+    same approach as `ForgettingCallback` and `DataMapsCallback`.
+
+    Usage:
+        callback = AUMCallback()
+        trainer = Trainer(..., callbacks=[callback])
+        callback.trainer = trainer
+        trainer.train()
+    """
+
+    def __init__(self):
+        # One list of margins (one entry per epoch) per example index.
+        self.margins: dict = {}
+        self.trainer: Optional[Trainer] = None
+
+    @staticmethod
+    def compute_margins(logits: np.ndarray, labels: np.ndarray) -> np.ndarray:
+        """Assigned-label logit minus the largest other logit, per row."""
+        logits = np.asarray(logits, dtype=np.float64)
+        labels = np.asarray(labels).astype(int)
+        rows = np.arange(len(labels))
+        gold = logits[rows, labels]
+        others = logits.copy()
+        others[rows, labels] = -np.inf
+        return gold - others.max(axis=1)
+
+    def on_epoch_end(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
+        if self.trainer is None or self.trainer.train_dataset is None:
+            return
+
+        predictions = self.trainer.predict(self.trainer.train_dataset)
+        if predictions.predictions is None or predictions.label_ids is None:
+            return
+
+        margins = self.compute_margins(predictions.predictions, predictions.label_ids)
+        for i, m in enumerate(margins):
+            self.margins.setdefault(i, []).append(float(m))
+
+    def calculate_aum(self) -> List[float]:
+        """Returns the Area Under the Margin (mean margin over epochs) per example."""
+        if not self.margins:
+            return []
+        n = max(self.margins.keys()) + 1
+        aum = [0.0] * n
+        for i, m in self.margins.items():
+            aum[i] = float(np.mean(m))
+        return aum
