@@ -18,7 +18,7 @@ Data pruning is the process of selecting a smaller, more informative, and a high
 * 🎯 **Supervised**: Score data based on model outputs (e.g., cross-entropy loss, forgetting scores).
 * 🔍 **Unsupervised**: Score data based on intrinsic properties (e.g., clustering embeddings, perplexity scores).
 * 🏷️ **Label-Noise Detection**: Find and remove mislabeled examples with Area Under the Margin (AUM).
-* ✂️ **Multiple Pruning Strategies**: Supports top/bottom-k, threshold, stratified, coverage-centric, importance-resampling, graph-based (D2) and random pruning.
+* ✂️ **Multiple Pruning Strategies**: Supports top/bottom-k, threshold, stratified, coverage-centric, importance-resampling, graph-based (D2), moderate (median-band) and random pruning.
 
 ## 📦 Installation
 
@@ -96,6 +96,7 @@ The `PruningPipeline` is a convenience wrapper that chains a `Scorer` and a `Pru
 - **`SemDeDupScorer`**: (Unsupervised) [SemDeDup](https://arxiv.org/abs/2303.09540) semantic deduplication: clusters embeddings and scores each example by its max cosine similarity to another example in the cluster (near 1 = near-duplicate). Prune with `ThresholdPruner(threshold=1 - eps)` or `BottomKPruner`.
 - **`DSIRScorer`**: (Unsupervised, targeted) [DSIR](https://arxiv.org/abs/2302.03169) (Xie et al., NeurIPS 2023): selects data that resembles a small *target* set. Fits hashed unigram/bigram models on the target and raw data and scores each example by its log importance weight (higher = more target-like). No model or GPU needed, so it scales to very large corpora. Pair with `ImportanceResamplingPruner` (as in the paper) or `TopKPruner`.
 - **`IFDScorer`**: (Instruction tuning) [IFD / Cherry LLM](https://arxiv.org/abs/2308.12032) (Li et al., NAACL 2024): Instruction-Following Difficulty, `PPL(response | instruction) / PPL(response)` under a causal LM. High = the instruction barely helps, so the example is hard and informative; `>= 1` usually means a misaligned pair. Drop `>= 1` with `ThresholdPruner(threshold=1.0)`, then keep the top few percent with `TopKPruner`. A small proxy model such as GPT-2 works well ([Superfiltering](https://arxiv.org/abs/2402.00530)).
+- **`ModerateScorer`**: (Training-free) [Moderate Coreset](https://openreview.net/forum?id=7D5EECbOaf9) (Xia et al., ICLR 2023): Euclidean distance from each example's embedding to the mean embedding of its class (or a global centre without labels). Small = easy and prototypical, large = hard, outlier or likely mislabeled. Pair with `ModeratePruner`. Works with any frozen encoder, precomputed `embeddings=`, or an `embedding` column.
 - **`CrossEntropyScorer`**: (Supervised) Scores examples based on the cross-entropy loss from a given model.
 - **`EL2NScorer`**: (Supervised) [EL2N](https://arxiv.org/abs/2107.07075) (Paul et al., 2021): L2 norm of the error between predicted probabilities and the one-hot label; keep the highest scores with `TopKPruner`.
 - **`ForgettingScorer`**: (Supervised) Works with a `ForgettingCallback` to score examples based on how many times they are "forgotten" during training.
@@ -113,6 +114,7 @@ The `PruningPipeline` is a convenience wrapper that chains a `Scorer` and a `Pru
 - **`CoveragePruner`**: [Coverage-centric Coreset Selection](https://arxiv.org/abs/2210.15809) (Zheng et al., 2023): drops the hardest fraction (likely noisy), then samples evenly across score strata so the subset covers easy-to-hard examples. Strong at high pruning rates; use with difficulty scores such as `EL2NScorer`.
 - **`ImportanceResamplingPruner`**: Samples `k` examples without replacement with probability proportional to `exp(score / temperature)` via the Gumbel top-k trick, the resampling step of [DSIR](https://arxiv.org/abs/2302.03169). Use with log-weight scores such as `DSIRScorer`. It keeps more diversity than `TopKPruner`.
 - **`D2Pruner`**: [D2 Pruning](https://arxiv.org/abs/2310.07931) (Maharana et al., ICLR 2024): builds a kNN graph over example embeddings, spreads difficulty scores to neighbours (forward message passing), then greedily selects the highest-scoring example and down-weights its neighbours (reverse message passing). The subset favours hard examples and still covers the whole embedding space. Use with any difficulty scorer (`EL2NScorer`, `CrossEntropyScorer`, `ForgettingScorer`, ...) plus embeddings from an `embedding` column, `prune(..., embeddings=...)`, or a `model`/`tokenizer`.
+- **`ModeratePruner`**: [Moderate Coreset](https://openreview.net/forum?id=7D5EECbOaf9) (Xia et al., ICLR 2023): keeps the `k` examples whose scores are closest to the median and drops both tails (easy/redundant and outlier/noisy). Robust to label noise and corrupted inputs, and a strong, cheap baseline. Works with any score; pass `class_column="label"` to take the median band within each class.
 - **`RandomPruner`**: Randomly selects `k` examples, ignoring scores. Useful for establishing a baseline.
 
 ### Callbacks
@@ -283,6 +285,23 @@ coreset = pruner.prune(scored)
 ```
 
 If you already have embeddings (e.g. from a sentence encoder), pass them directly: `pruner.prune(scored, embeddings=emb)`.
+
+## 🎯 Training-Free Selection with Moderate Coreset
+
+`ModerateScorer` + `ModeratePruner` need no training run. Embed the data with any frozen encoder, measure each example's distance to its class centre, and keep the examples closest to the median distance. That drops the easiest, most redundant examples and the outliers (often noisy labels), so it is a good default when the data may be dirty:
+
+```python
+from dprune import PruningPipeline, ModerateScorer, ModeratePruner
+
+scorer = ModerateScorer(
+    model=model, tokenizer=tokenizer, text_column="text", label_column="label",
+)  # or ModerateScorer(embeddings=emb) with precomputed sentence embeddings
+pruner = ModeratePruner(k=0.5)  # keep the middle 50% of distances
+
+coreset = PruningPipeline(scorer=scorer, pruner=pruner).run(train_dataset)
+```
+
+`ModeratePruner` works on any score. For example, `ModeratePruner(k=0.5).prune(EL2NScorer(...).score(ds))` keeps the median-difficulty band, which the paper reports also works. Use `class_column="label"` to keep class proportions.
 
 ## 🍒 Selecting Instruction-Tuning Data with IFD
 

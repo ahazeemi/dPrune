@@ -430,3 +430,106 @@ class DSIRScorer(Scorer):
             scores = scores / np.maximum(lengths, 1.0)
 
         return dataset.add_column("score", scores.tolist())
+
+
+def _class_center_distances(embeddings: np.ndarray, labels: Optional[np.ndarray]) -> np.ndarray:
+    """Euclidean distance of every example to the mean embedding of its class."""
+    if labels is None:
+        return np.linalg.norm(embeddings - embeddings.mean(axis=0), axis=1)
+    distances = np.empty(len(embeddings), dtype=np.float64)
+    for c in np.unique(labels):
+        idx = np.where(labels == c)[0]
+        distances[idx] = np.linalg.norm(embeddings[idx] - embeddings[idx].mean(axis=0), axis=1)
+    return distances
+
+
+class ModerateScorer(Scorer):
+    """
+    Distance-to-class-centre scorer from Xia et al., ICLR 2023, "Moderate Coreset:
+    A Universal Method of Data Selection for Real-world Data-efficient Deep
+    Learning" (https://openreview.net/forum?id=7D5EECbOaf9).
+
+    Each example is embedded, the mean embedding of each class is computed, and the
+    score is the Euclidean distance from the example to its class mean. Small
+    distances are easy, prototypical examples; large distances are hard examples,
+    outliers or likely label noise. Pair with `ModeratePruner` to keep the examples
+    whose distance is closest to the median, which is the paper's method.
+
+    No training is needed: any frozen encoder works (the paper uses features of a
+    pretrained model). Without a label column, a single global centre is used.
+
+    Embeddings come from (in order) the `embeddings` argument, the
+    `embedding_column` of the dataset, or `model` / `tokenizer` (CLS embedding of
+    `text_column`).
+    """
+
+    def __init__(
+        self,
+        model: Optional[PreTrainedModel] = None,
+        tokenizer: Optional[PreTrainedTokenizer] = None,
+        text_column: Optional[str] = None,
+        label_column: Optional[str] = "label",
+        batch_size: int = 8,
+        embeddings: Optional[np.ndarray] = None,
+        embedding_column: str = "embedding",
+        normalize_embeddings: bool = False,
+    ):
+        """
+        Args:
+            model, tokenizer, text_column: Used to embed the text (CLS embedding).
+                Not needed if `embeddings` or an `embedding_column` is given.
+            label_column (Optional[str]): Column with class labels. Set to None
+                for unlabeled data (one global centre).
+            batch_size (int): Batch size for embedding extraction.
+            embeddings (Optional[np.ndarray]): Precomputed embeddings of shape
+                (len(dataset), dim).
+            embedding_column (str): Dataset column holding precomputed embeddings.
+            normalize_embeddings (bool): L2-normalise embeddings first (useful
+                for sentence-embedding models trained with cosine similarity).
+        """
+        self.model = model
+        self.tokenizer = tokenizer
+        self.text_column = text_column
+        self.label_column = label_column
+        self.batch_size = batch_size
+        self.embeddings = None if embeddings is None else np.asarray(embeddings, dtype=np.float64)
+        self.embedding_column = embedding_column
+        self.normalize_embeddings = normalize_embeddings
+
+    def _embed(self, dataset: Dataset) -> np.ndarray:
+        if self.embeddings is not None:
+            emb = self.embeddings
+        elif self.embedding_column in dataset.column_names:
+            emb = np.asarray(dataset[self.embedding_column], dtype=np.float64)
+        elif self.model is not None and self.tokenizer is not None and self.text_column is not None:
+            emb = _get_embeddings(
+                dataset, self.model, self.tokenizer, self.text_column, self.batch_size
+            ).astype(np.float64)
+        else:
+            raise ValueError(
+                "ModerateScorer needs embeddings: pass `embeddings=`, add an "
+                f"'{self.embedding_column}' column, or provide `model`, `tokenizer` "
+                "and `text_column`."
+            )
+        if emb.ndim != 2 or emb.shape[0] != len(dataset):
+            raise ValueError(
+                f"embeddings must have shape (num_examples, dim); got {emb.shape} "
+                f"for {len(dataset)} examples."
+            )
+        return emb
+
+    def score(self, dataset: Dataset, **kwargs) -> Dataset:
+        emb = self._embed(dataset)
+        if self.normalize_embeddings:
+            norms = np.linalg.norm(emb, axis=1, keepdims=True)
+            emb = emb / np.where(norms == 0, 1.0, norms)
+
+        labels = None
+        if self.label_column is not None:
+            if self.label_column not in dataset.column_names:
+                raise ValueError(f"Label column '{self.label_column}' not found in dataset.")
+            labels = np.asarray(dataset[self.label_column])
+
+        distances = _class_center_distances(emb, labels)
+        self.median_ = float(np.median(distances))
+        return dataset.add_column("score", distances.tolist())

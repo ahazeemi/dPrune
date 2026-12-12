@@ -421,3 +421,78 @@ class D2Pruner(Pruner):
                     heapq.heappush(heap, (-node[j], j))
 
         return scored_dataset.select(sorted(candidates[picked].tolist()))
+
+
+def _moderate_indices(scores: np.ndarray, k_examples: int) -> np.ndarray:
+    """
+    Indices of the `k_examples` scores closest to the median, in rank order
+    (the central window of the sorted scores, as in the Moderate-DS reference
+    implementation). Ties are broken by original position.
+    """
+    n = len(scores)
+    order = np.argsort(scores, kind="stable")
+    start = (n - k_examples) // 2
+    return np.sort(order[start:start + k_examples])
+
+
+class ModeratePruner(Pruner):
+    """
+    Moderate Coreset selection from Xia et al., ICLR 2023, "Moderate Coreset: A
+    Universal Method of Data Selection for Real-world Data-efficient Deep Learning"
+    (https://openreview.net/forum?id=7D5EECbOaf9).
+
+    Keeps the `k` examples whose scores sit closest to the score median and drops
+    both tails. The paper's argument is that the median is a robust summary of the
+    score distribution: low-score examples are easy and redundant, high-score ones
+    are often outliers, noisy labels or corrupted inputs, and the middle band is a
+    good proxy for the full data. It is cheap, needs no training, and stays strong
+    under label noise, corrupted images and adversarial examples.
+
+    Use it with `ModerateScorer` (distance to the class centre in embedding space,
+    the paper's default), or with any other score (EL2N, forgetting, ...), which the
+    paper shows also works.
+
+    Args:
+        k: Number (int) or fraction (float in [0, 1]) of examples to keep.
+        class_column: If set, select the moderate band within each class
+            separately, keeping each class's share of the data (largest-remainder
+            rounding). By default the band is taken over the whole dataset, as in
+            the paper's reference code.
+    """
+
+    def __init__(self, k: Union[float, int], class_column: str = None):
+        self.k = k
+        self.class_column = class_column
+
+    def prune(self, scored_dataset: Dataset, **kwargs) -> Dataset:
+        if isinstance(self.k, float) and (self.k < 0 or self.k > 1):
+            raise ValueError(f"k must be a float between 0 and 1, but got {self.k}")
+
+        n = len(scored_dataset)
+        k_examples = math.ceil(n * self.k) if isinstance(self.k, float) else self.k
+        if k_examples >= n:
+            return scored_dataset
+        if k_examples <= 0:
+            return scored_dataset.select([])
+
+        scores = np.asarray(scored_dataset["score"], dtype=np.float64)
+
+        if self.class_column is None:
+            keep = _moderate_indices(scores, k_examples)
+        else:
+            if self.class_column not in scored_dataset.column_names:
+                raise ValueError(f"Column '{self.class_column}' not found in dataset.")
+            labels = np.asarray(scored_dataset[self.class_column])
+            classes, counts = np.unique(labels, return_counts=True)
+            quota = counts * k_examples / n
+            alloc = np.floor(quota).astype(int)
+            remainder = k_examples - alloc.sum()
+            if remainder > 0:
+                alloc[np.argsort(-(quota - alloc), kind="stable")[:remainder]] += 1
+            keep = []
+            for c, k_c in zip(classes, alloc):
+                idx = np.where(labels == c)[0]
+                keep.append(idx[_moderate_indices(scores[idx], int(k_c))])
+            keep = np.sort(np.concatenate(keep))
+
+        return scored_dataset.select(keep.tolist())
