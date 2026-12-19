@@ -17,6 +17,7 @@ Data pruning is the process of selecting a smaller, more informative, and a high
 * 🧠 **Supervised & Unsupervised Scoring Methods**: Includes a variety of common pruning techniques.
 * 🎯 **Supervised**: Score data based on model outputs (e.g., cross-entropy loss, forgetting scores).
 * 🔍 **Unsupervised**: Score data based on intrinsic properties (e.g., clustering embeddings, perplexity scores).
+* 🧹 **Deduplication**: Remove exact and near-duplicate documents with MinHash + LSH (lexical) or SemDeDup (semantic).
 * 🏷️ **Label-Noise Detection**: Find and remove mislabeled examples with Area Under the Margin (AUM).
 * ✂️ **Multiple Pruning Strategies**: Supports top/bottom-k, threshold, stratified, coverage-centric, importance-resampling, graph-based (D2), moderate (median-band) and random pruning.
 
@@ -94,6 +95,7 @@ The `PruningPipeline` is a convenience wrapper that chains a `Scorer` and a `Pru
 - **`KMeansCentroidDistanceScorer`**: (Unsupervised) Embeds the data, performs k-means clustering, and scores each example by its distance to its cluster centroid.
 - **`PerplexityScorer`**: (Unsupervised) Calculates perplexity score for each example using the KenLM n-gram language model.
 - **`SemDeDupScorer`**: (Unsupervised) [SemDeDup](https://arxiv.org/abs/2303.09540) semantic deduplication: clusters embeddings and scores each example by its max cosine similarity to another example in the cluster (near 1 = near-duplicate). Prune with `ThresholdPruner(threshold=1 - eps)` or `BottomKPruner`.
+- **`MinHashDedupScorer`**: (Unsupervised, deduplication) [NearDup / MinHash + LSH](https://arxiv.org/abs/2107.06499) (Lee et al., ACL 2022, "Deduplicating Training Data Makes Language Models Better"): shingles each document into word 5-grams, estimates Jaccard similarity with MinHash signatures, finds candidate pairs with LSH banding, links pairs at or above `threshold` (default 0.8) and keeps one document per connected component. Adds `score` (0 for kept documents, similarity for removed ones), `duplicate_cluster` and `is_duplicate`. Remove duplicates with `scorer.deduplicate(scored)` or `ThresholdPruner(threshold=0.8, keep="below")`. Pure NumPy, no model or GPU, so it is a cheap first step before any other scorer.
 - **`DSIRScorer`**: (Unsupervised, targeted) [DSIR](https://arxiv.org/abs/2302.03169) (Xie et al., NeurIPS 2023): selects data that resembles a small *target* set. Fits hashed unigram/bigram models on the target and raw data and scores each example by its log importance weight (higher = more target-like). No model or GPU needed, so it scales to very large corpora. Pair with `ImportanceResamplingPruner` (as in the paper) or `TopKPruner`.
 - **`IFDScorer`**: (Instruction tuning) [IFD / Cherry LLM](https://arxiv.org/abs/2308.12032) (Li et al., NAACL 2024): Instruction-Following Difficulty, `PPL(response | instruction) / PPL(response)` under a causal LM. High = the instruction barely helps, so the example is hard and informative; `>= 1` usually means a misaligned pair. Drop `>= 1` with `ThresholdPruner(threshold=1.0)`, then keep the top few percent with `TopKPruner`. A small proxy model such as GPT-2 works well ([Superfiltering](https://arxiv.org/abs/2402.00530)).
 - **`ModerateScorer`**: (Training-free) [Moderate Coreset](https://openreview.net/forum?id=7D5EECbOaf9) (Xia et al., ICLR 2023): Euclidean distance from each example's embedding to the mean embedding of its class (or a global centre without labels). Small = easy and prototypical, large = hard, outlier or likely mislabeled. Pair with `ModeratePruner`. Works with any frozen encoder, precomputed `embeddings=`, or an `embedding` column.
@@ -122,6 +124,21 @@ The `PruningPipeline` is a convenience wrapper that chains a `Scorer` and a `Pru
 - **`ForgettingCallback`**: A `TrainerCallback` that records learning events during training to be used with the `ForgettingScorer`.
 - **`DataMapsCallback`**: A `TrainerCallback` that records per-epoch gold-label probabilities, to be used with the `DataMapsScorer`.
 - **`AUMCallback`**: A `TrainerCallback` that records per-epoch margins (assigned-label logit minus the largest other logit), to be used with the `AUMScorer`.
+
+## 🧹 Near-Duplicate Removal with MinHash
+
+```python
+from datasets import load_dataset
+from dprune import MinHashDedupScorer
+
+ds = load_dataset("imdb", split="train")
+scorer = MinHashDedupScorer(text_column="text", threshold=0.8, ngram_size=5, num_perm=128)
+scored = scorer.score(ds)
+print(f"Near-duplicates found: {sum(scored['is_duplicate'])}")
+deduped = scorer.deduplicate(scored)  # one document per duplicate cluster
+```
+
+`num_bands` is picked automatically so the LSH S-curve sits just below `threshold`; raise `num_perm` for more accurate similarity estimates. Use `unit="char"` for short or non-space-delimited text, and `keep="longest"` to keep the longest document of each cluster.
 
 ## 🏷️ Removing Mislabeled Examples with AUM
 
