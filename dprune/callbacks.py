@@ -2,6 +2,8 @@ import numpy as np
 from typing import List, Optional
 from transformers import TrainerCallback, TrainingArguments, TrainerState, TrainerControl, Trainer
 
+from .scorers.instruction import LESSCheckpoint
+
 
 class ForgettingCallback(TrainerCallback):
     """
@@ -178,3 +180,63 @@ class AUMCallback(TrainerCallback):
         for i, m in self.margins.items():
             aum[i] = float(np.mean(m))
         return aum
+
+
+class LESSCallback(TrainerCallback):
+    """
+    A TrainerCallback that records what `LESSScorer` needs from a warmup run
+    (Xia et al., ICML 2024, "LESS: Selecting Influential Data for Targeted
+    Instruction Tuning", https://arxiv.org/abs/2402.04333). At the end of every
+    epoch it stores a CPU copy of the trainable parameters and their Adam
+    moments, plus the average learning rate of the epoch.
+
+    Each checkpoint takes about three times the memory of the trainable
+    parameters, so use it with LoRA adapters or a small model. It does not
+    support sharded parameters or optimizer states (DeepSpeed ZeRO, FSDP).
+
+    Usage:
+        callback = LESSCallback()
+        trainer = Trainer(..., callbacks=[callback])
+        trainer.train()
+        scorer = LESSScorer(..., checkpoints=callback.checkpoints)
+    """
+
+    def __init__(self):
+        self.checkpoints: List[LESSCheckpoint] = []
+        self._learning_rates: List[float] = []
+
+    def on_train_begin(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
+        self.checkpoints = []
+        self._learning_rates = []
+
+    def on_step_begin(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, optimizer=None, **kwargs):
+        if optimizer is not None:
+            self._learning_rates.append(float(optimizer.param_groups[0]["lr"]))
+
+    def on_epoch_end(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, model=None, optimizer=None, **kwargs):
+        if model is None or optimizer is None or not self._learning_rates:
+            return
+
+        params, exp_avg, exp_avg_sq = {}, {}, {}
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            params[name] = param.detach().cpu().clone()
+            moments = optimizer.state[param] if param in optimizer.state else {}
+            if "exp_avg" in moments and "exp_avg_sq" in moments:
+                exp_avg[name] = moments["exp_avg"].detach().cpu().clone()
+                exp_avg_sq[name] = moments["exp_avg_sq"].detach().cpu().clone()
+
+        group = optimizer.param_groups[0]
+        self.checkpoints.append(
+            LESSCheckpoint(
+                params=params,
+                learning_rate=float(np.mean(self._learning_rates)),
+                # No moments at all means the optimizer is not Adam-like.
+                exp_avg=exp_avg or None,
+                exp_avg_sq=exp_avg_sq or None,
+                betas=tuple(group.get("betas", (0.9, 0.999))),
+                eps=float(group.get("eps", 1e-8)),
+            )
+        )
+        self._learning_rates = []

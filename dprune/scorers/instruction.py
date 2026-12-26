@@ -2,7 +2,8 @@
 Scorers for selecting instruction-tuning data for (large) language models.
 """
 
-from typing import Callable, Dict, List, Optional, Union
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -68,7 +69,36 @@ def _mean_response_nll(
     return mean_nll.cpu().numpy()
 
 
-class IFDScorer(Scorer):
+class _InstructionScorer(Scorer):
+    """Prompt building and tokenization shared by the instruction-tuning scorers."""
+
+    def _build_prompt(self, example: Dict) -> str:
+        if callable(self.prompt_template):
+            return self.prompt_template(example)
+        instruction = example[self.instruction_column]
+        extra = ""
+        if self.input_column is not None and self.input_column in example:
+            extra = example[self.input_column] or ""
+        if isinstance(self.prompt_template, str):
+            return self.prompt_template.format(instruction=instruction, input=extra)
+        if extra.strip():
+            return ALPACA_PROMPT_INPUT.format(instruction=instruction, input=extra)
+        return ALPACA_PROMPT_NO_INPUT.format(instruction=instruction)
+
+    def _encode(self, texts: List[str]) -> List[List[int]]:
+        encoded = self.tokenizer(texts, add_special_tokens=False)["input_ids"]
+        return [list(ids) for ids in encoded]
+
+    def _device(self) -> torch.device:
+        if getattr(self.model, "hf_device_map", None):
+            # Model was dispatched across devices (e.g. device_map="auto").
+            return next(self.model.parameters()).device
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.model.to(device)
+        return device
+
+
+class IFDScorer(_InstructionScorer):
     """
     Instruction-Following Difficulty (IFD) scorer from Li et al., NAACL 2024,
     "From Quantity to Quality: Boosting LLM Performance with Self-Guided Data
@@ -159,37 +189,12 @@ class IFDScorer(Scorer):
         self.add_bos_token = add_bos_token
         self.return_components = return_components
 
-    def _build_prompt(self, example: Dict) -> str:
-        if callable(self.prompt_template):
-            return self.prompt_template(example)
-        instruction = example[self.instruction_column]
-        extra = ""
-        if self.input_column is not None and self.input_column in example:
-            extra = example[self.input_column] or ""
-        if isinstance(self.prompt_template, str):
-            return self.prompt_template.format(instruction=instruction, input=extra)
-        if extra.strip():
-            return ALPACA_PROMPT_INPUT.format(instruction=instruction, input=extra)
-        return ALPACA_PROMPT_NO_INPUT.format(instruction=instruction)
-
-    def _encode(self, texts: List[str]) -> List[List[int]]:
-        encoded = self.tokenizer(texts, add_special_tokens=False)["input_ids"]
-        return [list(ids) for ids in encoded]
-
     def _pad_token_id(self) -> int:
         for attr in ("pad_token_id", "eos_token_id", "bos_token_id"):
             value = getattr(self.tokenizer, attr, None)
             if value is not None:
                 return int(value)
         return 0
-
-    def _device(self) -> torch.device:
-        if getattr(self.model, "hf_device_map", None):
-            # Model was dispatched across devices (e.g. device_map="auto").
-            return next(self.model.parameters()).device
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model.to(device)
-        return device
 
     def score(self, dataset: Dataset, **kwargs) -> Dataset:
         """
@@ -250,3 +255,362 @@ class IFDScorer(Scorer):
             scored = scored.add_column("ppl_conditioned", [float(x) for x in ppl_cond])
             scored = scored.add_column("ppl_direct", [float(x) for x in ppl_direct])
         return scored
+
+
+@dataclass
+class LESSCheckpoint:
+    """
+    A training checkpoint used by `LESSScorer`. Usually recorded by a
+    `LESSCallback`, but it can also be built by hand from saved files.
+
+    Attributes:
+        params: Trainable parameters by name (as in ``model.named_parameters()``).
+        learning_rate: Average learning rate around this checkpoint, used as its
+            weight. Only the ratio between checkpoints matters.
+        exp_avg: Adam first moments by parameter name. If either moment is None,
+            training gradients are used as is (the SGD variant of LESS).
+        exp_avg_sq: Adam second moments by parameter name.
+        betas: Adam betas.
+        eps: Adam epsilon.
+    """
+
+    params: Dict[str, torch.Tensor]
+    learning_rate: float = 1.0
+    exp_avg: Optional[Dict[str, torch.Tensor]] = None
+    exp_avg_sq: Optional[Dict[str, torch.Tensor]] = None
+    betas: Tuple[float, float] = (0.9, 0.999)
+    eps: float = 1e-8
+
+
+class _SparseProjection:
+    """
+    Random projection to ``dim`` dimensions that adds each coordinate, with a
+    random sign, to one random output bucket (CountSketch). Inner products are
+    preserved in expectation, with error on the order of ``1 / sqrt(dim)``.
+    """
+
+    def __init__(self, input_dim: int, dim: int, seed: int, device: torch.device):
+        generator = torch.Generator().manual_seed(seed)
+        self.dim = dim
+        self.bucket = torch.randint(
+            0, dim, (input_dim,), generator=generator, dtype=torch.int32
+        ).to(device)
+        self.sign = (
+            torch.randint(0, 2, (input_dim,), generator=generator, dtype=torch.int8)
+            .mul_(2)
+            .sub_(1)
+            .to(device)
+        )
+
+    def __call__(self, vector: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros(self.dim, dtype=vector.dtype, device=vector.device)
+        return out.index_add_(0, self.bucket, vector * self.sign)
+
+
+class LESSScorer(_InstructionScorer):
+    """
+    LESS scorer from Xia et al., ICML 2024, "LESS: Selecting Influential Data
+    for Targeted Instruction Tuning" (https://arxiv.org/abs/2402.04333).
+
+    Given a few examples of a target task, LESS estimates how much a training
+    step on each candidate would reduce the target loss. The score of a
+    candidate x is
+
+        sum_i w_i * cos(g_adam(x; theta_i), g(z; theta_i))
+
+    averaged over the target examples z, where theta_i are checkpoints of a
+    short warmup run, w_i their normalised learning rates, g the loss gradient
+    and g_adam the update Adam would make given its state at theta_i. With
+    several target subtasks (``target_group_column``) the score is the largest
+    of the per-subtask averages. Scores lie in [-1, 1] (up to projection error)
+    and higher means more useful for the target. The paper keeps the top 5%.
+
+    Recommended use, as in the paper: wrap the model with LoRA, train it briefly
+    on a random ~5% of the data with a `LESSCallback`, then score the full pool::
+
+        callback = LESSCallback()
+        Trainer(model=lora_model, ..., callbacks=[callback]).train()
+        scorer = LESSScorer(
+            lora_model, tokenizer, target_dataset, checkpoints=callback.checkpoints
+        )
+        selected = TopKPruner(k=0.05).prune(scorer.score(dataset))
+
+    Without ``checkpoints`` the model's current weights and plain gradients are
+    used, which is cheaper but less faithful to the paper.
+
+    Gradients are taken over the parameters with ``requires_grad=True``, one
+    example at a time, so the cost is one forward and backward pass per example
+    and checkpoint. Use LoRA or ``param_filter`` to keep this tractable for
+    large models. Only target gradients are held in memory.
+
+    The official code projects with a dense Rademacher matrix. This class uses a
+    sparse random projection, which has the same purpose and needs no extra
+    dependency.
+    """
+
+    def __init__(
+        self,
+        model: PreTrainedModel,
+        tokenizer: PreTrainedTokenizer,
+        target_dataset: Dataset,
+        checkpoints: Optional[Sequence[LESSCheckpoint]] = None,
+        target_group_column: Optional[str] = None,
+        instruction_column: str = "instruction",
+        response_column: str = "output",
+        input_column: Optional[str] = "input",
+        prompt_template: Optional[Union[str, Callable[[Dict], str]]] = None,
+        max_length: int = 512,
+        proj_dim: Optional[int] = 8192,
+        param_filter: Optional[Callable[[str], bool]] = None,
+        add_bos_token: bool = True,
+        add_eos_token: bool = True,
+        seed: int = 42,
+    ):
+        """
+        Args:
+            model (PreTrainedModel): A causal language model, ideally with LoRA
+                adapters. Its weights are restored after scoring.
+            tokenizer (PreTrainedTokenizer): The model's tokenizer.
+            target_dataset (Dataset): A few examples of the target task, with
+                the same columns as the data to score.
+            checkpoints (Optional[Sequence[LESSCheckpoint]]): Warmup checkpoints,
+                e.g. ``LESSCallback().checkpoints``.
+            target_group_column (Optional[str]): Column of ``target_dataset``
+                naming the subtask of each target example.
+            instruction_column, response_column, input_column, prompt_template:
+                As in `IFDScorer`.
+            max_length (int): Maximum number of tokens per example. The response
+                is truncated first, then the prompt from the left.
+            proj_dim (Optional[int]): Dimension gradients are projected to, or
+                None to use full gradients.
+            param_filter (Optional[Callable]): Keep only the trainable parameters
+                whose name satisfies this predicate.
+            add_bos_token (bool): Prepend the BOS token if the tokenizer has one.
+            add_eos_token (bool): Append the EOS token to the response if the
+                tokenizer has one.
+            seed (int): Seed of the random projection.
+        """
+        if not isinstance(max_length, int) or max_length < 2:
+            raise ValueError("max_length must be an integer >= 2")
+        if proj_dim is not None and (not isinstance(proj_dim, int) or proj_dim <= 0):
+            raise ValueError("proj_dim must be a positive integer or None")
+        if prompt_template is not None and not (
+            isinstance(prompt_template, str) or callable(prompt_template)
+        ):
+            raise ValueError("prompt_template must be a format string or a callable")
+        if len(target_dataset) == 0:
+            raise ValueError("target_dataset is empty")
+        if (
+            target_group_column is not None
+            and target_group_column not in target_dataset.column_names
+        ):
+            raise ValueError(
+                f"target_dataset has no column '{target_group_column}'"
+            )
+        if checkpoints is not None:
+            checkpoints = list(checkpoints)
+            if not checkpoints:
+                raise ValueError(
+                    "checkpoints is empty. Did the warmup training run?"
+                )
+            rates = [c.learning_rate for c in checkpoints]
+            if min(rates) < 0 or sum(rates) <= 0:
+                raise ValueError(
+                    "checkpoint learning rates must be non-negative and not all zero"
+                )
+        self.model = model
+        self.tokenizer = tokenizer
+        self.target_dataset = target_dataset
+        self.checkpoints = checkpoints
+        self.target_group_column = target_group_column
+        self.instruction_column = instruction_column
+        self.response_column = response_column
+        self.input_column = input_column
+        self.prompt_template = prompt_template
+        self.max_length = max_length
+        self.proj_dim = proj_dim
+        self.param_filter = param_filter
+        self.add_bos_token = add_bos_token
+        self.add_eos_token = add_eos_token
+        self.seed = seed
+
+    def _tokenize(self, example: Dict) -> Tuple[List[int], int]:
+        """Returns the token ids of an example and where its response starts."""
+        prompt, response = self._encode(
+            [self._build_prompt(example), str(example[self.response_column])]
+        )
+        bos_id = getattr(self.tokenizer, "bos_token_id", None)
+        eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        bos = [int(bos_id)] if self.add_bos_token and bos_id is not None else []
+        if self.add_eos_token and eos_id is not None and response:
+            response = response + [int(eos_id)]
+        response = response[: self.max_length - len(bos)]
+        budget = self.max_length - len(bos) - len(response)
+        prompt = prompt[max(0, len(prompt) - budget) :] if budget > 0 else []
+        # The first token of a sequence has no context to be predicted from.
+        start = max(1, len(bos) + len(prompt))
+        return bos + prompt + response, start
+
+    def _gradient(
+        self, example: Dict, params: List[torch.Tensor], device: torch.device
+    ) -> Optional[torch.Tensor]:
+        """Flat gradient of the mean response loss, or None if there is no response token."""
+        ids, start = self._tokenize(example)
+        if start >= len(ids):
+            return None
+        input_ids = torch.tensor([ids], dtype=torch.long, device=device)
+        with torch.enable_grad():
+            logits = self.model(
+                input_ids=input_ids, attention_mask=torch.ones_like(input_ids)
+            ).logits[0, start - 1 : -1]
+            loss = torch.nn.functional.cross_entropy(
+                logits.float(), input_ids[0, start:].to(logits.device)
+            )
+            grads = torch.autograd.grad(loss, params, allow_unused=True)
+        return torch.cat(
+            [
+                (torch.zeros_like(p) if g is None else g).reshape(-1).float().to(device)
+                for g, p in zip(grads, params)
+            ]
+        )
+
+    @staticmethod
+    def _flatten_state(
+        state: Dict[str, torch.Tensor],
+        names: List[str],
+        params: List[torch.Tensor],
+        device: torch.device,
+    ) -> torch.Tensor:
+        # Parameters Adam has never updated have no state, i.e. zero moments.
+        return torch.cat(
+            [
+                (state[n] if n in state else torch.zeros_like(p))
+                .reshape(-1)
+                .float()
+                .to(device)
+                for n, p in zip(names, params)
+            ]
+        )
+
+    def score(self, dataset: Dataset, **kwargs) -> Dataset:
+        """
+        Adds a ``score`` column with the influence of each example on the target
+        task. Examples without any response token have no gradient and score 0.
+        """
+        required = [self.response_column]
+        if not callable(self.prompt_template):
+            required.append(self.instruction_column)
+        for name, ds in (("Dataset", dataset), ("target_dataset", self.target_dataset)):
+            missing = [c for c in required if c not in ds.column_names]
+            if missing:
+                raise ValueError(f"{name} is missing column(s): {missing}")
+
+        named = [
+            (n, p)
+            for n, p in self.model.named_parameters()
+            if p.requires_grad and (self.param_filter is None or self.param_filter(n))
+        ]
+        if not named:
+            raise ValueError("The model has no trainable parameters to take gradients of")
+        names = [n for n, _ in named]
+        for ckpt in self.checkpoints or []:
+            absent = [n for n in names if n not in ckpt.params]
+            if absent:
+                raise ValueError(f"Checkpoint is missing parameter(s): {absent[:5]}")
+
+        if self.target_group_column is None:
+            group_ids = [0] * len(self.target_dataset)
+        else:
+            values = self.target_dataset[self.target_group_column]
+            index = {v: i for i, v in enumerate(dict.fromkeys(values))}
+            group_ids = [index[v] for v in values]
+
+        device = self._device()
+        # Moving a model can replace its parameters, so look them up again.
+        all_params = dict(self.model.named_parameters())
+        params = [all_params[n] for n in names]
+        size = sum(p.numel() for p in params)
+        project = (
+            _SparseProjection(size, self.proj_dim, self.seed, device)
+            if self.proj_dim is not None and self.proj_dim < size
+            else lambda vector: vector
+        )
+
+        was_training = self.model.training
+        # A checkpoint holds every trainable parameter, including filtered-out ones.
+        original = (
+            {n: p.detach().cpu().clone() for n, p in all_params.items() if p.requires_grad}
+            if self.checkpoints
+            else {}
+        )
+        checkpoints = self.checkpoints or [None]
+        total_lr = sum(c.learning_rate for c in self.checkpoints or []) or 1.0
+        influence = np.zeros((len(dataset), max(group_ids) + 1))
+        self.model.eval()
+        try:
+            for i, ckpt in enumerate(checkpoints):
+                weight = 1.0
+                exp_avg = exp_avg_sq = None
+                if ckpt is not None:
+                    weight = ckpt.learning_rate / total_lr
+                    self._load_params(all_params, ckpt.params)
+                    if ckpt.exp_avg is not None and ckpt.exp_avg_sq is not None:
+                        exp_avg = self._flatten_state(ckpt.exp_avg, names, params, device)
+                        exp_avg_sq = self._flatten_state(
+                            ckpt.exp_avg_sq, names, params, device
+                        )
+
+                targets = self._target_directions(group_ids, params, project, device)
+                desc = f"Scoring LESS (checkpoint {i + 1}/{len(checkpoints)})"
+                for j, example in enumerate(tqdm(dataset, desc=desc)):
+                    grad = self._gradient(example, params, device)
+                    if grad is None:
+                        continue
+                    if exp_avg is not None:
+                        beta1, beta2 = ckpt.betas
+                        second = beta2 * exp_avg_sq + (1 - beta2) * grad**2
+                        grad = beta1 * exp_avg + (1 - beta1) * grad
+                        grad = grad / torch.sqrt(second + ckpt.eps)
+                    unit = torch.nn.functional.normalize(project(grad), dim=0)
+                    influence[j] += weight * (targets @ unit).cpu().numpy()
+        finally:
+            self._load_params(all_params, original)
+            self.model.train(was_training)
+
+        scores = influence.max(axis=1)
+        return dataset.add_column("score", [float(s) for s in scores])
+
+    @staticmethod
+    def _load_params(
+        all_params: Dict[str, torch.Tensor], values: Dict[str, torch.Tensor]
+    ) -> None:
+        with torch.no_grad():
+            for name, value in values.items():
+                if name in all_params:
+                    all_params[name].copy_(value)
+
+    def _target_directions(
+        self,
+        group_ids: List[int],
+        params: List[torch.Tensor],
+        project: Callable[[torch.Tensor], torch.Tensor],
+        device: torch.device,
+    ) -> torch.Tensor:
+        """
+        Mean of the normalised target gradients of each group. Its dot product
+        with a unit vector is the mean cosine similarity to the group.
+        """
+        sums: Dict[int, torch.Tensor] = {}
+        counts: Dict[int, int] = {}
+        for example, group in zip(self.target_dataset, group_ids):
+            grad = self._gradient(example, params, device)
+            if grad is None:
+                continue
+            unit = torch.nn.functional.normalize(project(grad), dim=0)
+            sums[group] = sums[group] + unit if group in sums else unit
+            counts[group] = counts.get(group, 0) + 1
+        if len(sums) < max(group_ids) + 1:
+            raise ValueError(
+                "Every target group needs at least one example with a non-empty response"
+            )
+        return torch.stack([sums[g] / counts[g] for g in sorted(sums)])

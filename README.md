@@ -19,6 +19,7 @@ Data pruning is the process of selecting a smaller, more informative, and a high
 * 🔍 **Unsupervised**: Score data based on intrinsic properties (e.g., clustering embeddings, perplexity scores).
 * 🧹 **Deduplication**: Remove exact and near-duplicate documents with MinHash + LSH (lexical) or SemDeDup (semantic).
 * 🏷️ **Label-Noise Detection**: Find and remove mislabeled examples with Area Under the Margin (AUM).
+* 🧭 **Targeted Selection**: Pick the data that helps a specific task, by text similarity (DSIR) or gradient influence (LESS).
 * ✂️ **Multiple Pruning Strategies**: Supports top/bottom-k, threshold, stratified, coverage-centric, importance-resampling, graph-based (D2), moderate (median-band) and random pruning.
 
 ## 📦 Installation
@@ -98,6 +99,7 @@ The `PruningPipeline` is a convenience wrapper that chains a `Scorer` and a `Pru
 - **`MinHashDedupScorer`**: (Unsupervised, deduplication) [NearDup / MinHash + LSH](https://arxiv.org/abs/2107.06499) (Lee et al., ACL 2022, "Deduplicating Training Data Makes Language Models Better"): shingles each document into word 5-grams, estimates Jaccard similarity with MinHash signatures, finds candidate pairs with LSH banding, links pairs at or above `threshold` (default 0.8) and keeps one document per connected component. Adds `score` (0 for kept documents, similarity for removed ones), `duplicate_cluster` and `is_duplicate`. Remove duplicates with `scorer.deduplicate(scored)` or `ThresholdPruner(threshold=0.8, keep="below")`. Pure NumPy, no model or GPU, so it is a cheap first step before any other scorer.
 - **`DSIRScorer`**: (Unsupervised, targeted) [DSIR](https://arxiv.org/abs/2302.03169) (Xie et al., NeurIPS 2023): selects data that resembles a small *target* set. Fits hashed unigram/bigram models on the target and raw data and scores each example by its log importance weight (higher = more target-like). No model or GPU needed, so it scales to very large corpora. Pair with `ImportanceResamplingPruner` (as in the paper) or `TopKPruner`.
 - **`IFDScorer`**: (Instruction tuning) [IFD / Cherry LLM](https://arxiv.org/abs/2308.12032) (Li et al., NAACL 2024): Instruction-Following Difficulty, `PPL(response | instruction) / PPL(response)` under a causal LM. High = the instruction barely helps, so the example is hard and informative; `>= 1` usually means a misaligned pair. Drop `>= 1` with `ThresholdPruner(threshold=1.0)`, then keep the top few percent with `TopKPruner`. A small proxy model such as GPT-2 works well ([Superfiltering](https://arxiv.org/abs/2402.00530)).
+- **`LESSScorer`**: (Instruction tuning, targeted) [LESS](https://arxiv.org/abs/2402.04333) (Xia et al., ICML 2024): given a few examples of a target task, scores each candidate by the cosine similarity between its Adam-adjusted gradient and the target gradients, summed over the checkpoints of a short warmup run recorded by a `LESSCallback`. Higher = more helpful for the target. The paper keeps the top 5% with `TopKPruner`. Works best with LoRA models.
 - **`ModerateScorer`**: (Training-free) [Moderate Coreset](https://openreview.net/forum?id=7D5EECbOaf9) (Xia et al., ICLR 2023): Euclidean distance from each example's embedding to the mean embedding of its class (or a global centre without labels). Small = easy and prototypical, large = hard, outlier or likely mislabeled. Pair with `ModeratePruner`. Works with any frozen encoder, precomputed `embeddings=`, or an `embedding` column.
 - **`CrossEntropyScorer`**: (Supervised) Scores examples based on the cross-entropy loss from a given model.
 - **`EL2NScorer`**: (Supervised) [EL2N](https://arxiv.org/abs/2107.07075) (Paul et al., 2021): L2 norm of the error between predicted probabilities and the one-hot label; keep the highest scores with `TopKPruner`.
@@ -124,6 +126,7 @@ The `PruningPipeline` is a convenience wrapper that chains a `Scorer` and a `Pru
 - **`ForgettingCallback`**: A `TrainerCallback` that records learning events during training to be used with the `ForgettingScorer`.
 - **`DataMapsCallback`**: A `TrainerCallback` that records per-epoch gold-label probabilities, to be used with the `DataMapsScorer`.
 - **`AUMCallback`**: A `TrainerCallback` that records per-epoch margins (assigned-label logit minus the largest other logit), to be used with the `AUMScorer`.
+- **`LESSCallback`**: A `TrainerCallback` that records per-epoch trainable parameters, Adam moments and learning rates, to be used with the `LESSScorer`.
 
 ## 🧹 Near-Duplicate Removal with MinHash
 
@@ -347,6 +350,37 @@ cherry = TopKPruner(k=0.1).prune(valid)                               # keep the
 ```
 
 The prompt defaults to the Alpaca template from the paper. Pass `prompt_template="..."` (with `{instruction}` / `{input}`) or a callable such as `lambda ex: tokenizer.apply_chat_template(...)` for chat models.
+
+## 🧭 Targeted Instruction Selection with LESS
+
+`LESSScorer` answers "which training examples would help *this* task the most?" from a handful of target examples. Train a LoRA model briefly on a small random subset, then rank the full pool by gradient similarity to the target. This example uses [`peft`](https://github.com/huggingface/peft) (`pip install peft`):
+
+```python
+from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer
+from dprune import LESSCallback, LESSScorer, RandomPruner, TopKPruner
+
+tokenizer = AutoTokenizer.from_pretrained(model_name)
+model = AutoModelForCausalLM.from_pretrained(model_name)
+model = get_peft_model(model, LoraConfig(task_type="CAUSAL_LM", r=8))
+
+# 1. Warm up on a random 5% of the pool. The callback stores one checkpoint per epoch.
+warmup = RandomPruner(k=0.05).prune(dataset)
+callback = LESSCallback()
+trainer = Trainer(model=model, args=training_args, train_dataset=tokenize(warmup), callbacks=[callback])
+trainer.train()
+
+# 2. Score the whole pool against a few target examples and keep the top 5%.
+scorer = LESSScorer(
+    model, tokenizer,
+    target_dataset=target_examples,     # same columns as `dataset`
+    checkpoints=callback.checkpoints,
+    # target_group_column="subtask",    # optional: score against the best-matching subtask
+)
+selected = TopKPruner(k=0.05).prune(scorer.score(dataset))
+```
+
+`tokenize` stands for your usual SFT preprocessing. Scoring costs one forward and backward pass per example and checkpoint. Without `checkpoints`, the current model weights and plain gradients are used, which skips the warmup but departs from the paper. Fine-tune the final model from the original base weights, not from the warmup model.
 
 ## 🧪 Running Tests
 
