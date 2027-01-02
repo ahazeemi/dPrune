@@ -26,6 +26,17 @@ ALPACA_PROMPT_NO_INPUT = (
     "\n\n### Response:"
 )
 
+# Prompts the released DEITA scorers were trained with. Whitespace matters.
+DEITA_COMPLEXITY_PROMPT = (
+    "You are a helpful assistant. Please identify the complexity score of the "
+    "following user query. \n##Query: {instruction}  \n##Complexity: "
+)
+DEITA_QUALITY_PROMPT = (
+    "You are a helpful assistant. Please identify the quality score of the "
+    "Response corresponding to the Question. \n #Question#:\n{instruction}"
+    "\n#Response#:\n{output} \n##Quality: "
+)
+
 
 def _mean_response_nll(
     model: PreTrainedModel,
@@ -88,6 +99,13 @@ class _InstructionScorer(Scorer):
     def _encode(self, texts: List[str]) -> List[List[int]]:
         encoded = self.tokenizer(texts, add_special_tokens=False)["input_ids"]
         return [list(ids) for ids in encoded]
+
+    def _pad_token_id(self) -> int:
+        for attr in ("pad_token_id", "eos_token_id", "bos_token_id"):
+            value = getattr(self.tokenizer, attr, None)
+            if value is not None:
+                return int(value)
+        return 0
 
     def _device(self) -> torch.device:
         if getattr(self.model, "hf_device_map", None):
@@ -188,13 +206,6 @@ class IFDScorer(_InstructionScorer):
         self.batch_size = batch_size
         self.add_bos_token = add_bos_token
         self.return_components = return_components
-
-    def _pad_token_id(self) -> int:
-        for attr in ("pad_token_id", "eos_token_id", "bos_token_id"):
-            value = getattr(self.tokenizer, attr, None)
-            if value is not None:
-                return int(value)
-        return 0
 
     def score(self, dataset: Dataset, **kwargs) -> Dataset:
         """
@@ -614,3 +625,231 @@ class LESSScorer(_InstructionScorer):
                 "Every target group needs at least one example with a non-empty response"
             )
         return torch.stack([sums[g] / counts[g] for g in sorted(sums)])
+
+
+class DeitaScorer(_InstructionScorer):
+    """
+    Complexity and quality scorer of DEITA, from Liu et al., ICLR 2024, "What Makes
+    Good Data for Alignment? A Comprehensive Study of Automatic Data Selection in
+    Instruction Tuning" (https://arxiv.org/abs/2312.15685).
+
+    Two causal LMs, fine-tuned to rate data from 1 to 6, read each example: one
+    rates the complexity of the instruction, the other the quality of the response.
+    A rating is the expected value of the next token over the tokens "1" to "6".
+    The score is ``complexity * quality`` (1 to 36, higher is better), summed over
+    the turns of a conversation.
+
+    The paper then selects with `ReprFilterPruner`, which skips examples too
+    similar to better-scoring ones::
+
+        tokenizer = AutoTokenizer.from_pretrained("hkust-nlp/deita-quality-scorer")
+        scorer = DeitaScorer(
+            tokenizer,
+            complexity_model=AutoModelForCausalLM.from_pretrained(
+                "hkust-nlp/deita-complexity-scorer"),
+            quality_model=AutoModelForCausalLM.from_pretrained(
+                "hkust-nlp/deita-quality-scorer"),
+        )
+        scored = scorer.score(dataset)
+        selected = ReprFilterPruner(k=6000, threshold=0.9).prune(scored, embeddings=emb)
+
+    The released scorers are large. To hold one at a time in memory, score twice
+    with one model each: a rating whose model is missing is read from the
+    ``complexity_score`` / ``quality_score`` column if the dataset has it.
+    """
+
+    _RATINGS = ("complexity", "quality")
+
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizer,
+        complexity_model: Optional[PreTrainedModel] = None,
+        quality_model: Optional[PreTrainedModel] = None,
+        instruction_column: str = "instruction",
+        response_column: str = "output",
+        input_column: Optional[str] = "input",
+        conversation_column: Optional[str] = None,
+        max_length: int = 2048,
+        batch_size: int = 8,
+        score_token_ids: Optional[Sequence[int]] = None,
+    ):
+        """
+        Args:
+            tokenizer (PreTrainedTokenizer): Tokenizer shared by both models.
+            complexity_model (Optional[PreTrainedModel]): Rates instructions.
+            quality_model (Optional[PreTrainedModel]): Rates responses. At least
+                one of the two models is required.
+            instruction_column (str): Column holding the instruction.
+            response_column (str): Column holding the response.
+            input_column (Optional[str]): Column holding optional extra input (as
+                in Alpaca), appended to the instruction on a new line.
+            conversation_column (Optional[str]): Column of multi-turn
+                conversations, used instead of the three columns above. Messages
+                use ``role``/``content`` or ShareGPT ``from``/``value`` keys.
+            max_length (int): Maximum number of prompt tokens. Longer prompts are
+                cut just before the closing part that asks for the rating.
+            batch_size (int): Batch size for scoring.
+            score_token_ids (Optional[Sequence[int]]): Ids of the tokens "1" to
+                "6", in that order. Looked up in the tokenizer by default.
+        """
+        if complexity_model is None and quality_model is None:
+            raise ValueError("Provide complexity_model, quality_model, or both")
+        if not isinstance(max_length, int) or max_length < 64:
+            raise ValueError("max_length must be an integer >= 64")
+        if not isinstance(batch_size, int) or batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer")
+        self.tokenizer = tokenizer
+        self.complexity_model = complexity_model
+        self.quality_model = quality_model
+        self.instruction_column = instruction_column
+        self.response_column = response_column
+        self.input_column = input_column
+        self.conversation_column = conversation_column
+        self.max_length = max_length
+        self.batch_size = batch_size
+        if score_token_ids is None:
+            # SentencePiece tokenizers may put a word-boundary token before a digit.
+            encoded = self._encode([str(i) for i in range(1, 7)])
+            score_token_ids = [ids[-1] for ids in encoded if ids]
+        self.score_token_ids = [int(i) for i in score_token_ids]
+        if len(set(self.score_token_ids)) != 6:
+            raise ValueError(
+                "score_token_ids must hold six distinct ids, for the tokens '1' to '6'"
+            )
+
+    def _turns(self, example: Dict) -> List[Tuple[str, str]]:
+        """The (instruction, response) pairs of an example."""
+        if self.conversation_column is None:
+            instruction = str(example[self.instruction_column])
+            extra = example.get(self.input_column) if self.input_column else None
+            if extra and extra.strip():
+                instruction = f"{instruction}\n{extra}"
+            return [(instruction, str(example.get(self.response_column) or ""))]
+
+        turns: List[Tuple[str, str]] = []
+        for message in example[self.conversation_column]:
+            role = message.get("role") or message.get("from")
+            text = message.get("content") or message.get("value") or ""
+            if role in ("user", "human"):
+                turns.append((text, ""))
+            elif role in ("assistant", "gpt") and turns and not turns[-1][1]:
+                turns[-1] = (turns[-1][0], text)
+        return turns
+
+    def _rate(
+        self, model: PreTrainedModel, name: str, turns: List[Tuple[str, str]]
+    ) -> np.ndarray:
+        """Expected rating in [1, 6] of each turn."""
+        template = (
+            DEITA_COMPLEXITY_PROMPT if name == "complexity" else DEITA_QUALITY_PROMPT
+        )
+        # Text after the last placeholder, kept when a prompt is truncated.
+        n_tail = len(self._encode([template[template.rindex("}") + 1 :]])[0])
+        bos_id = getattr(self.tokenizer, "bos_token_id", None)
+        bos = [int(bos_id)] if bos_id is not None else []
+        limit = self.max_length - len(bos)
+        pad_id = self._pad_token_id()
+
+        self.model = model
+        device = self._device()
+        values = torch.arange(1, 7, dtype=torch.float32)
+        ratings = []
+        was_training = model.training
+        model.eval()
+        try:
+            for start in tqdm(
+                range(0, len(turns), self.batch_size), desc=f"Scoring {name}"
+            ):
+                prompts = [
+                    template.format(instruction=q, output=a)
+                    for q, a in turns[start : start + self.batch_size]
+                ]
+                sequences = [
+                    bos
+                    + (
+                        ids
+                        if len(ids) <= limit
+                        else ids[: limit - n_tail] + ids[-n_tail:]
+                    )
+                    for ids in self._encode(prompts)
+                ]
+                lengths = torch.tensor([len(s) for s in sequences])
+                input_ids = torch.full(
+                    (len(sequences), int(lengths.max())), pad_id, dtype=torch.long
+                )
+                for i, seq in enumerate(sequences):
+                    input_ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+                mask = (torch.arange(input_ids.size(1))[None] < lengths[:, None]).long()
+                with torch.no_grad():
+                    logits = model(
+                        input_ids=input_ids.to(device), attention_mask=mask.to(device)
+                    ).logits
+                rows = torch.arange(len(sequences), device=logits.device)
+                last = logits[rows, lengths.to(logits.device) - 1]
+                probs = last[:, self.score_token_ids].float().softmax(dim=-1).cpu()
+                ratings.append((probs @ values).numpy())
+        finally:
+            model.train(was_training)
+            self.model = None
+        return np.concatenate(ratings) if ratings else np.array([])
+
+    def score(self, dataset: Dataset, **kwargs) -> Dataset:
+        """
+        Adds a ``score`` column, plus ``complexity_score`` and/or ``quality_score``
+        (one float per example, or a list with one float per turn when
+        ``conversation_column`` is set). Conversations without a user turn score 0.
+        Existing columns with these names are overwritten.
+        """
+        if self.conversation_column is not None:
+            required = [self.conversation_column]
+        else:
+            required = [self.instruction_column]
+            if self.quality_model is not None:
+                required.append(self.response_column)
+        missing = [c for c in required if c not in dataset.column_names]
+        if missing:
+            raise ValueError(f"Dataset is missing column(s): {missing}")
+
+        per_example = [self._turns(example) for example in dataset]
+        turns = [turn for example in per_example for turn in example]
+        bounds = np.cumsum([0] + [len(example) for example in per_example])
+
+        product = np.ones(len(turns))
+        computed = {}
+        for name in self._RATINGS:
+            model = getattr(self, f"{name}_model")
+            column = f"{name}_score"
+            if model is not None:
+                ratings = self._rate(model, name, turns).astype(np.float64)
+                computed[column] = ratings
+            elif column in dataset.column_names:
+                ratings = np.array(
+                    [
+                        r
+                        for value in dataset[column]
+                        for r in (value if isinstance(value, list) else [value])
+                    ],
+                    dtype=np.float64,
+                )
+                if len(ratings) != len(turns):
+                    raise ValueError(
+                        f"Column '{column}' does not have one rating per turn"
+                    )
+            else:
+                continue
+            product = product * ratings
+
+        spans = list(zip(bounds[:-1], bounds[1:]))
+        columns = {"score": [float(product[a:b].sum()) for a, b in spans]}
+        for column, ratings in computed.items():
+            if self.conversation_column is None:
+                columns[column] = [float(r) for r in ratings]
+            else:
+                columns[column] = [[float(r) for r in ratings[a:b]] for a, b in spans]
+
+        stale = [c for c in columns if c in dataset.column_names]
+        if stale:
+            dataset = dataset.remove_columns(stale)
+        for column, values in columns.items():
+            dataset = dataset.add_column(column, values)
+        return dataset

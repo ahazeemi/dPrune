@@ -1,5 +1,6 @@
 import math
-from typing import Union
+import warnings
+from typing import Optional, Union
 import numpy as np
 from datasets import Dataset
 from ..base import Pruner
@@ -496,3 +497,109 @@ class ModeratePruner(Pruner):
             keep = np.sort(np.concatenate(keep))
 
         return scored_dataset.select(keep.tolist())
+
+
+class ReprFilterPruner(Pruner):
+    """
+    Score-first, diversity-aware selection (the "Repr Filter" of DEITA) from Liu et
+    al., ICLR 2024, "What Makes Good Data for Alignment? A Comprehensive Study of
+    Automatic Data Selection in Instruction Tuning" (https://arxiv.org/abs/2312.15685).
+
+    Examples are visited from the highest to the lowest score. An example is kept
+    only if its cosine similarity to every example kept so far is at most
+    `threshold`, and selection stops once `k` examples are kept. The result has the
+    best-scoring examples without near-duplicates of each other.
+
+    Use it with `DeitaScorer` (the paper's setup) or any score where higher is
+    better. Embeddings come from ``prune(dataset, embeddings=...)`` or from
+    `embedding_column` of the scored dataset. The paper's code uses the last-token
+    hidden state of a causal LM; sentence embeddings are a cheaper alternative.
+    Similarities differ a lot between encoders, so tune `threshold` for yours.
+
+    Args:
+        k: Budget, as a number (int) or fraction (float in [0, 1]) of examples.
+            None keeps every example that passes the filter. Fewer than `k`
+            examples are returned, with a warning, if too few pass.
+        threshold: Maximum cosine similarity between two kept examples.
+        embedding_column: Dataset column holding embedding vectors.
+        batch_size: Candidates compared per step. Affects speed, not the result.
+
+    Examples with a NaN score are never selected.
+    """
+
+    def __init__(
+        self,
+        k: Optional[Union[float, int]] = None,
+        threshold: float = 0.9,
+        embedding_column: str = "embedding",
+        batch_size: int = 1024,
+    ):
+        if not (-1 <= threshold <= 1):
+            raise ValueError("threshold must be a cosine similarity in [-1, 1].")
+        if not (isinstance(batch_size, int) and batch_size > 0):
+            raise ValueError("batch_size must be a positive integer.")
+        if isinstance(k, float) and not (0 <= k <= 1):
+            raise ValueError(f"k must be a float between 0 and 1, but got {k}")
+        if k is not None and k < 0:
+            raise ValueError("k must be non-negative.")
+        self.k = k
+        self.threshold = threshold
+        self.embedding_column = embedding_column
+        self.batch_size = batch_size
+
+    def prune(self, scored_dataset: Dataset, embeddings=None, **kwargs) -> Dataset:
+        n = len(scored_dataset)
+        if self.k is None:
+            budget = n
+        elif isinstance(self.k, float):
+            budget = math.ceil(n * self.k)
+        else:
+            budget = min(self.k, n)
+        if budget == 0:
+            return scored_dataset.select([])
+
+        if embeddings is None:
+            if self.embedding_column not in scored_dataset.column_names:
+                raise ValueError(
+                    "ReprFilterPruner needs embeddings: pass `embeddings=` to prune() "
+                    f"or add an '{self.embedding_column}' column."
+                )
+            embeddings = scored_dataset[self.embedding_column]
+        emb = np.array(embeddings, dtype=np.float32)
+        if emb.ndim != 2 or emb.shape[0] != n:
+            raise ValueError(
+                f"embeddings must have shape (num_examples, dim); got {emb.shape} "
+                f"for {n} examples."
+            )
+        norms = np.linalg.norm(emb, axis=1, keepdims=True)
+        emb /= np.where(norms == 0, 1.0, norms)
+
+        scores = np.asarray(scored_dataset["score"], dtype=np.float64)
+        order = np.argsort(-scores, kind="stable")
+        order = order[~np.isnan(scores[order])]
+
+        kept = []
+        for start in range(0, len(order), self.batch_size):
+            batch = order[start:start + self.batch_size]
+            # Compare with the examples kept in earlier batches, one chunk at a time.
+            for c in range(0, len(kept), self.batch_size):
+                if len(batch) == 0:
+                    break
+                sims = emb[batch] @ emb[kept[c:c + self.batch_size]].T
+                batch = batch[sims.max(axis=1) <= self.threshold]
+            # Resolve redundancy inside the batch in score order.
+            redundant = np.zeros(len(batch), dtype=bool)
+            for i, idx in enumerate(batch):
+                if redundant[i]:
+                    continue
+                kept.append(int(idx))
+                if len(kept) == budget:
+                    return scored_dataset.select(sorted(kept))
+                redundant[i + 1:] |= emb[batch[i + 1:]] @ emb[idx] > self.threshold
+
+        if self.k is not None:
+            warnings.warn(
+                f"Only {len(kept)} of the {budget} requested examples passed the "
+                f"similarity filter. Raise `threshold` (now {self.threshold}) to keep more."
+            )
+        return scored_dataset.select(sorted(kept))

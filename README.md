@@ -20,7 +20,7 @@ Data pruning is the process of selecting a smaller, more informative, and a high
 * 🧹 **Deduplication**: Remove exact and near-duplicate documents with MinHash + LSH (lexical) or SemDeDup (semantic).
 * 🏷️ **Label-Noise Detection**: Find and remove mislabeled examples with Area Under the Margin (AUM).
 * 🧭 **Targeted Selection**: Pick the data that helps a specific task, by text similarity (DSIR) or gradient influence (LESS).
-* ✂️ **Multiple Pruning Strategies**: Supports top/bottom-k, threshold, stratified, coverage-centric, importance-resampling, graph-based (D2), moderate (median-band) and random pruning.
+* ✂️ **Multiple Pruning Strategies**: Supports top/bottom-k, threshold, stratified, coverage-centric, importance-resampling, graph-based (D2), moderate (median-band), score-first diversity filtering (DEITA) and random pruning.
 
 ## 📦 Installation
 
@@ -99,6 +99,7 @@ The `PruningPipeline` is a convenience wrapper that chains a `Scorer` and a `Pru
 - **`MinHashDedupScorer`**: (Unsupervised, deduplication) [NearDup / MinHash + LSH](https://arxiv.org/abs/2107.06499) (Lee et al., ACL 2022, "Deduplicating Training Data Makes Language Models Better"): shingles each document into word 5-grams, estimates Jaccard similarity with MinHash signatures, finds candidate pairs with LSH banding, links pairs at or above `threshold` (default 0.8) and keeps one document per connected component. Adds `score` (0 for kept documents, similarity for removed ones), `duplicate_cluster` and `is_duplicate`. Remove duplicates with `scorer.deduplicate(scored)` or `ThresholdPruner(threshold=0.8, keep="below")`. Pure NumPy, no model or GPU, so it is a cheap first step before any other scorer.
 - **`DSIRScorer`**: (Unsupervised, targeted) [DSIR](https://arxiv.org/abs/2302.03169) (Xie et al., NeurIPS 2023): selects data that resembles a small *target* set. Fits hashed unigram/bigram models on the target and raw data and scores each example by its log importance weight (higher = more target-like). No model or GPU needed, so it scales to very large corpora. Pair with `ImportanceResamplingPruner` (as in the paper) or `TopKPruner`.
 - **`IFDScorer`**: (Instruction tuning) [IFD / Cherry LLM](https://arxiv.org/abs/2308.12032) (Li et al., NAACL 2024): Instruction-Following Difficulty, `PPL(response | instruction) / PPL(response)` under a causal LM. High = the instruction barely helps, so the example is hard and informative; `>= 1` usually means a misaligned pair. Drop `>= 1` with `ThresholdPruner(threshold=1.0)`, then keep the top few percent with `TopKPruner`. A small proxy model such as GPT-2 works well ([Superfiltering](https://arxiv.org/abs/2402.00530)).
+- **`DeitaScorer`**: (Instruction tuning) [DEITA](https://arxiv.org/abs/2312.15685) (Liu et al., ICLR 2024): rates the complexity of each instruction and the quality of each response from 1 to 6 with two fine-tuned LMs, and scores the example by their product (summed over the turns of a conversation). Works with the released `hkust-nlp/deita-complexity-scorer` and `hkust-nlp/deita-quality-scorer`. Pair with `ReprFilterPruner`.
 - **`LESSScorer`**: (Instruction tuning, targeted) [LESS](https://arxiv.org/abs/2402.04333) (Xia et al., ICML 2024): given a few examples of a target task, scores each candidate by the cosine similarity between its Adam-adjusted gradient and the target gradients, summed over the checkpoints of a short warmup run recorded by a `LESSCallback`. Higher = more helpful for the target. The paper keeps the top 5% with `TopKPruner`. Works best with LoRA models.
 - **`ModerateScorer`**: (Training-free) [Moderate Coreset](https://openreview.net/forum?id=7D5EECbOaf9) (Xia et al., ICLR 2023): Euclidean distance from each example's embedding to the mean embedding of its class (or a global centre without labels). Small = easy and prototypical, large = hard, outlier or likely mislabeled. Pair with `ModeratePruner`. Works with any frozen encoder, precomputed `embeddings=`, or an `embedding` column.
 - **`CrossEntropyScorer`**: (Supervised) Scores examples based on the cross-entropy loss from a given model.
@@ -119,6 +120,7 @@ The `PruningPipeline` is a convenience wrapper that chains a `Scorer` and a `Pru
 - **`ImportanceResamplingPruner`**: Samples `k` examples without replacement with probability proportional to `exp(score / temperature)` via the Gumbel top-k trick, the resampling step of [DSIR](https://arxiv.org/abs/2302.03169). Use with log-weight scores such as `DSIRScorer`. It keeps more diversity than `TopKPruner`.
 - **`D2Pruner`**: [D2 Pruning](https://arxiv.org/abs/2310.07931) (Maharana et al., ICLR 2024): builds a kNN graph over example embeddings, spreads difficulty scores to neighbours (forward message passing), then greedily selects the highest-scoring example and down-weights its neighbours (reverse message passing). The subset favours hard examples and still covers the whole embedding space. Use with any difficulty scorer (`EL2NScorer`, `CrossEntropyScorer`, `ForgettingScorer`, ...) plus embeddings from an `embedding` column, `prune(..., embeddings=...)`, or a `model`/`tokenizer`.
 - **`ModeratePruner`**: [Moderate Coreset](https://openreview.net/forum?id=7D5EECbOaf9) (Xia et al., ICLR 2023): keeps the `k` examples whose scores are closest to the median and drops both tails (easy/redundant and outlier/noisy). Robust to label noise and corrupted inputs, and a strong, cheap baseline. Works with any score; pass `class_column="label"` to take the median band within each class.
+- **`ReprFilterPruner`**: The score-first, diversity-aware filter of [DEITA](https://arxiv.org/abs/2312.15685) (Liu et al., ICLR 2024): goes through examples from best to worst score and skips any whose cosine similarity to an already kept example exceeds `threshold`, until `k` are kept. Works with any score where higher is better, plus an `embedding` column or `prune(..., embeddings=...)`.
 - **`RandomPruner`**: Randomly selects `k` examples, ignoring scores. Useful for establishing a baseline.
 
 ### Callbacks
@@ -350,6 +352,31 @@ cherry = TopKPruner(k=0.1).prune(valid)                               # keep the
 ```
 
 The prompt defaults to the Alpaca template from the paper. Pass `prompt_template="..."` (with `{instruction}` / `{input}`) or a callable such as `lambda ex: tokenizer.apply_chat_template(...)` for chat models.
+
+## 🥇 Quality, Complexity and Diversity with DEITA
+
+[DEITA](https://arxiv.org/abs/2312.15685) picks instruction data that is complex, well answered and not redundant. The authors report strong chat models from only 6K selected examples. `DeitaScorer` rates the data and `ReprFilterPruner` takes the best examples while skipping near-duplicates:
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from dprune import DeitaScorer, ReprFilterPruner
+
+tokenizer = AutoTokenizer.from_pretrained("hkust-nlp/deita-quality-scorer")
+
+# The scorers are large, so load one at a time. The second pass reuses the
+# `complexity_score` column and multiplies both ratings into `score`.
+complexity_model = AutoModelForCausalLM.from_pretrained("hkust-nlp/deita-complexity-scorer", torch_dtype="auto")
+scored = DeitaScorer(tokenizer, complexity_model=complexity_model).score(dataset)
+del complexity_model
+
+quality_model = AutoModelForCausalLM.from_pretrained("hkust-nlp/deita-quality-scorer", torch_dtype="auto")
+scored = DeitaScorer(tokenizer, quality_model=quality_model).score(scored)
+
+# `embeddings`: one vector per example, from any encoder.
+selected = ReprFilterPruner(k=6000, threshold=0.9).prune(scored, embeddings=embeddings)
+```
+
+For chat data, pass `conversation_column="messages"` (`role`/`content` or ShareGPT `from`/`value` keys). Similarity scales differ between encoders, so check how many examples pass and adjust `threshold`. `ReprFilterPruner` also works with other scores, for example `IFDScorer` after dropping values `>= 1`.
 
 ## 🧭 Targeted Instruction Selection with LESS
 
